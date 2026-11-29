@@ -39,7 +39,7 @@ contract SkyV1Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     }
 
     function protocolVersion() external pure override returns (uint256) {
-        return 1_001_000; // 1.1.0: the yield fee
+        return 1_002_000; // 1.2.0: collectYieldFee
     }
 
     function deposit(address asset, uint256 amount) external override onlyOwner {
@@ -75,6 +75,14 @@ contract SkyV1Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     /**
      * The vault's sUSDS in USDC, as the PSM would pay it out.
      */
+    function _holder() internal view override returns (address) {
+        return owner();
+    }
+
+    function _receiptToken(address) internal view override returns (address) {
+        return address(sUsds);
+    }
+
     function _gross(address) internal view override returns (uint256) {
         uint256 shares = sUsds.balanceOf(owner());
         if (shares == 0) return 0;

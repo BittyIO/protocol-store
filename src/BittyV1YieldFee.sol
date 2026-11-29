@@ -27,6 +27,10 @@ import {SafeERC20} from "openzeppelin-contracts/contracts/token/ERC20/utils/Safe
  *            above the position would shield later earnings from the fee. The cost is that a
  *            recovery after a real loss is charged as earnings.
  *          - {getBalance} answers what the vault can take out: the position less the fee owed.
+ *          - {collectYieldFee} is open to anyone because nothing about it is the caller's to
+ *            choose - not the amount, not the destination - so the worst a caller can do is make
+ *            Bitty collect early. It exists for positions that never withdraw, which would
+ *            otherwise never pay.
  *
  *         An asset the clone has never booked - every asset of a clone upgraded from a release
  *         before this fee - starts at what it is worth when first touched, with nothing owed: what a
@@ -45,6 +49,9 @@ abstract contract BittyV1YieldFee {
     uint256 public constant YIELD_FEE_BPS = 500;
 
     event YieldFeePaid(address indexed asset, uint256 fee);
+    event YieldFeeCollected(address indexed asset, address indexed receiptToken, uint256 fee, uint256 receiptAmount);
+
+    error NoYieldFeeOwed();
 
     struct Position {
         uint128 principal;
@@ -160,6 +167,33 @@ abstract contract BittyV1YieldFee {
         }
         uint256 removed = grossBefore > grossAfter ? grossBefore - grossAfter : 0;
         p.principal = p.principal > removed ? uint128(p.principal - removed) : 0;
+    }
+
+    function _holder() internal view virtual returns (address);
+
+    function _receiptToken(address asset) internal view virtual returns (address);
+
+    /**
+     * @dev Paid in the receipt token, not the asset: no protocol withdrawal, so it works when Aave is
+     *      fully utilised and needs no Lido queue. Rounds down so the vault never pays more than it
+     *      owes. The principal is reset so the same earnings are never charged twice. No minimum,
+     *      unlike a partial withdrawal: there the vault pays the gas, here the caller does.
+     *
+     *      Reverts for a vault that has only ever deposited: the vault grants the clone its receipt
+     *      allowance at its first withdrawal, not at deposit.
+     */
+    function collectYieldFee(address asset) external returns (uint256 receiptAmount) {
+        Position storage p = _yieldFee().positions[asset];
+        uint256 gross = _gross(asset);
+        uint256 owed = _owed(p, gross);
+        if (owed == 0) revert NoYieldFeeOwed();
+
+        address token = _receiptToken(asset);
+        address vault = _holder();
+        receiptAmount = IERC20(token).balanceOf(vault) * owed / gross;
+        IERC20(token).safeTransferFrom(vault, FEE_RECIPIENT, receiptAmount);
+        p.principal = uint128(_gross(asset));
+        emit YieldFeeCollected(asset, token, owed, receiptAmount);
     }
 
     /**

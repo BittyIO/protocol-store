@@ -31,7 +31,7 @@ contract AaveV3Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     }
 
     function protocolVersion() external pure override returns (uint256) {
-        return 1_001_000; // 1.1.0: the yield fee
+        return 1_002_000; // 1.2.0: collectYieldFee
     }
 
     function _getAToken(address asset) private view returns (address) {
@@ -56,6 +56,14 @@ contract AaveV3Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     function _minFee(address asset) internal view override returns (uint256) {
         uint256 unit = 10 ** IERC20Metadata(asset).decimals();
         return IBittyV1Guard(BITTY_GUARD).assetCategory(asset) & ASSET_STABLE_COIN != 0 ? 100 * unit : unit / 10;
+    }
+
+    function _holder() internal view override returns (address) {
+        return owner();
+    }
+
+    function _receiptToken(address asset) internal view override returns (address) {
+        return _aToken(asset);
     }
 
     function _gross(address asset) internal view override returns (uint256) {

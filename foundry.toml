@@ -55,6 +55,9 @@ base-sepolia = { key = "${ETHERSCAN_API_KEY}", chain = 84532 }
 arbitrum = { key = "${ETHERSCAN_API_KEY}", chain = 42161 }
 bsc = { key = "${ETHERSCAN_API_KEY}", chain = 56 }
 
-# forge's build-time linter cannot parse Yul objects; the one Yul source is TRON's staking opcodes.
+# forge's linter and formatter cannot parse Yul objects; the one Yul source is TRON's staking opcodes.
 [lint]
+ignore = ["src/libs/tron/TronStakeOps.yul"]
+
+[fmt]
 ignore = ["src/libs/tron/TronStakeOps.yul"]
