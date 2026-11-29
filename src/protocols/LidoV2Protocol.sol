@@ -41,7 +41,7 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     }
 
     function protocolVersion() external pure override returns (uint256) {
-        return 1_001_000; // 1.1.0: the yield fee
+        return 1_002_000; // 1.2.0: collectYieldFee
     }
 
     receive() external payable {}
@@ -51,6 +51,14 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
      */
     function _minFee(address) internal pure override returns (uint256) {
         return 0.1 ether;
+    }
+
+    function _holder() internal view override returns (address) {
+        return owner();
+    }
+
+    function _receiptToken(address) internal view override returns (address) {
+        return address(stETH);
     }
 
     function _gross(address) internal view override returns (uint256) {

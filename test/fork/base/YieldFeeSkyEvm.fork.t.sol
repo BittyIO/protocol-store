@@ -33,6 +33,20 @@ contract YieldFeeSkyEvmFork is Test {
         assertApproxEqAbs(sky.feeOwed(address(usdc)), gain * 500 / 10_000, 1);
     }
 
+    function test_anyoneCollectsTheFeeOwedInSUsds() public {
+        IERC20 sUsds = IERC20(base.S_USDS);
+        uint256 owed = sky.feeOwed(address(usdc));
+        uint256 net = sky.getBalance(address(usdc));
+        uint256 c0 = sUsds.balanceOf(COLLECTOR);
+
+        vm.prank(makeAddr("anyone"));
+        uint256 moved = sky.collectYieldFee(address(usdc));
+
+        assertEq(sUsds.balanceOf(COLLECTOR) - c0, moved, "sUSDS to the collector");
+        assertEq(sky.feeOwed(address(usdc)), 0, "gain settled");
+        assertApproxEqAbs(sky.getBalance(address(usdc)), net, 2, "the vault's net balance is unchanged");
+    }
+
     function test_withdrawPaysRecipientExactlyAndTheCollectorTheFee() public {
         uint256 owed = sky.feeOwed(address(usdc));
         uint256 c0 = usdc.balanceOf(COLLECTOR);
