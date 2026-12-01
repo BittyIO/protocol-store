@@ -28,7 +28,7 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     IUnstETH public immutable unstETH;
     WETH public immutable weth;
 
-    mapping(address => address) public receiptTokenOf;
+    mapping(address => address) private _retiredReceiptTokenOf;
 
     constructor(address stETH_, address unstETH_, address weth_) {
         stETH = IStETH(stETH_);
@@ -41,7 +41,11 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     }
 
     function protocolVersion() external pure override returns (uint256) {
-        return 1_002_000; // 1.2.0: collectYieldFee
+        return 1_002_001; // 1.2.1: receipt token read from the venue, not a stored copy
+    }
+
+    function receiptTokenOf(address asset) external view returns (address) {
+        return asset == address(weth) ? address(stETH) : address(0);
     }
 
     receive() external payable {}
@@ -75,9 +79,6 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
         IERC20(address(weth)).safeTransferFrom(msg.sender, address(this), amount);
         (uint256 gross,) = _openBooks(asset);
 
-        if (receiptTokenOf[asset] == address(0)) {
-            receiptTokenOf[asset] = address(stETH);
-        }
         weth.withdraw(amount);
         uint256 stETHBefore = stETH.balanceOf(address(this));
         stETH.submit{value: amount}(address(this));
