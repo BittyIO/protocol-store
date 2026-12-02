@@ -268,8 +268,8 @@ contract CoWSwapV1ProtocolContractSignerTest is Test {
         assertEq(cow.isValidSignature(digest, abi.encode(uids, _safeSig(cow.vaultCancellationDigest(uids)))), INVALID);
     }
 
-    function test_version_is_1_0_4() public view {
-        assertEq(cow.protocolVersion(), 1_000_004);
-        assertEq(cow.versionName(), "1.0.4");
+    function test_version_is_1_1_0() public view {
+        assertEq(cow.protocolVersion(), 1_001_000);
+        assertEq(cow.versionName(), "1.1.0");
     }
 }

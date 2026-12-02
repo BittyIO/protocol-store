@@ -8,6 +8,7 @@ import {IERC20} from "openzeppelin-contracts/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "openzeppelin-contracts/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "openzeppelin-contracts/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Address} from "openzeppelin-contracts/contracts/utils/Address.sol";
+import {IBittyV1PremiumAware, IBittyV1PremiumBridge} from "../interfaces/IBittyV1Premium.sol";
 
 error BridgeFeeTooHigh();
 error BridgeAmountZero();
@@ -86,7 +87,12 @@ interface IAcrossSpokePool {
  *      CREATE2 hashes with 0x41 instead of 0xff, so those two values are constructor arguments. Left
  *      zero, TRON is not a destination from this deployment.
  */
-contract AcrossBridgeProtocol is IBittyV1BridgeProtocol, BittyV1ProtocolBase {
+contract AcrossBridgeProtocol is
+    IBittyV1BridgeProtocol,
+    IBittyV1PremiumAware,
+    IBittyV1PremiumBridge,
+    BittyV1ProtocolBase
+{
     using SafeERC20 for IERC20;
 
     /**
@@ -111,6 +117,7 @@ contract AcrossBridgeProtocol is IBittyV1BridgeProtocol, BittyV1ProtocolBase {
     // The fee Safe's own Bitty vault, so fees land under its locks and whitelist.
     address public constant FEE_RECIPIENT = 0xF0E7f6998B362BD15CF819C7EBfcaCe8865FECA0;
     uint256 public constant MAX_FEE_BPS = 20; // 0.2%
+    uint256 public constant PREMIUM_MAX_FEE_BPS = 10; // a premium vault's ceiling
     uint256 public constant MAX_COST_BPS = 300; // 3%, the most any route may let the bridge keep
     // The most flat cost any route may let the bridge keep on top, in whole output tokens: room for
     // a fee Across charges per transfer, not per amount (into TRON, ~6.2 USDT however much is sent).
@@ -147,16 +154,21 @@ contract AcrossBridgeProtocol is IBittyV1BridgeProtocol, BittyV1ProtocolBase {
      *      1.2.1: {bridgeTo} names the destination chain, which the quote must match, and takes the
      *      recipient as 32 bytes so a Solana address fits; the vault pays whitelisted recipients on
      *      other chains through it. 1.2.0 (0xA56bE4f4225C66B02A29c7D4E7E76a7BDaA31631) had neither.
+     *      1.3.0: {premiumBridge} and {premiumBridgeTo}, held to {PREMIUM_MAX_FEE_BPS}.
      *      1.2.0: {bridgeTo}, a bridge to someone else's address, which the vault meters as a send.
      *      1.1.1: the same bridge, deployed with TRON's vault factory and init-code hash on the
      *      chains Across serves to and from TRON.
      */
     function protocolVersion() external pure override returns (uint256) {
-        return 1_002_002;
+        return 1_003_000;
     }
 
     function maxFeeBps() external pure override returns (uint256) {
         return MAX_FEE_BPS;
+    }
+
+    function supportsPremium() external pure override returns (bool) {
+        return true;
     }
 
     /**
@@ -238,8 +250,29 @@ contract AcrossBridgeProtocol is IBittyV1BridgeProtocol, BittyV1ProtocolBase {
         onlyOwner
         returns (uint256 received)
     {
+        return _bridge(token, amount, fee, data, MAX_FEE_BPS);
+    }
+
+    /**
+     * The caller chooses the fee, so premium can only lower the ceiling it is held to: the vault
+     * calls this one when it is premium, and a premium vault can no longer be charged the normal fee.
+     */
+    function premiumBridge(address token, uint256 amount, uint256 fee, bytes calldata data)
+        external
+        payable
+        override
+        onlyOwner
+        returns (uint256 received)
+    {
+        return _bridge(token, amount, fee, data, PREMIUM_MAX_FEE_BPS);
+    }
+
+    function _bridge(address token, uint256 amount, uint256 fee, bytes calldata data, uint256 maxBps)
+        private
+        returns (uint256 received)
+    {
         if (amount == 0) revert BridgeAmountZero();
-        if (fee * 10_000 > amount * MAX_FEE_BPS) revert BridgeFeeTooHigh();
+        if (fee * 10_000 > amount * maxBps) revert BridgeFeeTooHigh();
         AcrossQuote memory q;
         address originOwner;
         if (data.length == QUOTE_WITH_ORIGIN_LENGTH) (q, originOwner) = abi.decode(data, (AcrossQuote, address));
@@ -287,8 +320,32 @@ contract AcrossBridgeProtocol is IBittyV1BridgeProtocol, BittyV1ProtocolBase {
         bytes32 recipient,
         bytes calldata data
     ) external override onlyOwner returns (uint256 received) {
+        return _bridgeTo(token, amount, fee, destinationChainId, recipient, data, MAX_FEE_BPS);
+    }
+
+    /// {bridgeTo} for a premium vault; see {premiumBridge}.
+    function premiumBridgeTo(
+        address token,
+        uint256 amount,
+        uint256 fee,
+        uint256 destinationChainId,
+        bytes32 recipient,
+        bytes calldata data
+    ) external override onlyOwner returns (uint256 received) {
+        return _bridgeTo(token, amount, fee, destinationChainId, recipient, data, PREMIUM_MAX_FEE_BPS);
+    }
+
+    function _bridgeTo(
+        address token,
+        uint256 amount,
+        uint256 fee,
+        uint256 destinationChainId,
+        bytes32 recipient,
+        bytes calldata data,
+        uint256 maxBps
+    ) private returns (uint256 received) {
         if (amount == 0) revert BridgeAmountZero();
-        if (fee * 10_000 > amount * MAX_FEE_BPS) revert BridgeFeeTooHigh();
+        if (fee * 10_000 > amount * maxBps) revert BridgeFeeTooHigh();
         if (token == address(0)) revert BridgeValueMismatch();
         address vault = msg.sender;
         if (recipient == 0 || recipient == _b32(vault)) revert BridgeRecipientInvalid();

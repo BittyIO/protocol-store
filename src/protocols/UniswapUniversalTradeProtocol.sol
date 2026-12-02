@@ -26,7 +26,7 @@ error NotAUniversalRoute();
  *         carries a per-hop price field an older v3 input list does not), which is exactly why the adapter
  *         never looks inside them.
  *
- *         Fee model: 0.2% market-swap fee to FEE_RECIPIENT, taken from the input when the sold token is a
+ *         Fee model: 0.2% market-swap fee (less for a premium vault, see {_feeBps}) to FEE_RECIPIENT, taken from the input when the sold token is a
  *         guard-registered stable coin, otherwise from the output. exact-out always takes it on the input
  *         actually spent. Output has to land on this adapter and clear the caller's minimum, or the swap
  *         reverts; unspent input goes back to the vault, and no Permit2 allowance outlives the block.
@@ -36,7 +36,8 @@ contract UniswapUniversalTradeProtocol is IBittyV1MarketTradeProtocol, BittyV1Pr
 
     // The fee Safe's own Bitty vault, so fees land under its locks and whitelist.
     address public constant FEE_RECIPIENT = 0xF0E7f6998B362BD15CF819C7EBfcaCe8865FECA0;
-    uint256 private constant SWAP_FEE_BPS = 20; // 0.2% market-swap fee
+    uint256 public constant SWAP_FEE_BPS = 20; // 0.2% market-swap fee
+    uint256 public constant PREMIUM_SWAP_FEE_BPS = 10; // what a premium vault pays instead
 
     address public immutable universalRouter; // the one router that reaches v2, v3 and v4
     address public immutable permit2; // canonical Permit2, how the Universal Router pulls funds
@@ -57,7 +58,7 @@ contract UniswapUniversalTradeProtocol is IBittyV1MarketTradeProtocol, BittyV1Pr
     }
 
     function protocolVersion() external pure override returns (uint256) {
-        return 1_000_001; // 1.0.1: fee to the fee Safe's vault
+        return 1_001_000; // 1.1.0: premium vaults pay the premium swap fee
     }
 
     /**
@@ -68,16 +69,33 @@ contract UniswapUniversalTradeProtocol is IBittyV1MarketTradeProtocol, BittyV1Pr
         return FEE_RECIPIENT;
     }
 
+    /**
+     * The vault builds `data` itself, so a premium vault says so by appending one word, 1, after the
+     * encoding; the caller has no say in it. Read only when `data` is exactly one word longer than the
+     * five fields encode to, so a vault that appends nothing - every vault from before premium - pays
+     * the normal fee, and an adapter from before premium ignores the word.
+     */
+    function _feeBps(bytes memory data, bytes memory route) internal pure returns (uint256) {
+        uint256 encoded = 6 * 32 + (route.length + 31) / 32 * 32;
+        if (data.length != encoded + 32) return SWAP_FEE_BPS;
+        uint256 flag;
+        assembly {
+            flag := mload(add(data, mload(data)))
+        }
+        return flag == 1 ? PREMIUM_SWAP_FEE_BPS : SWAP_FEE_BPS;
+    }
+
     receive() external payable {}
 
     function swap(bytes memory data, address recipient) external payable override onlyOwner {
         (address tokenIn, uint256 amountIn, address tokenOut, uint256 amountOutMinimum, bytes memory route) =
             abi.decode(data, (address, uint256, address, uint256, bytes));
 
+        uint256 feeBps = _feeBps(data, route);
         uint256 swapAmountIn = amountIn;
         bool feeFromOutput;
         if (_isStablecoin(tokenIn)) {
-            uint256 fee = amountIn * SWAP_FEE_BPS / 10_000;
+            uint256 fee = amountIn * feeBps / 10_000;
             if (fee > 0) {
                 _payFrom(tokenIn, feeRecipient(), fee);
                 swapAmountIn = amountIn - fee;
@@ -94,7 +112,7 @@ contract UniswapUniversalTradeProtocol is IBittyV1MarketTradeProtocol, BittyV1Pr
 
         uint256 payout = amountOut;
         if (feeFromOutput) {
-            uint256 fee = amountOut * SWAP_FEE_BPS / 10_000;
+            uint256 fee = amountOut * feeBps / 10_000;
             if (fee > 0) _pay(tokenOut, feeRecipient(), fee);
             payout = amountOut - fee;
         }
@@ -109,8 +127,9 @@ contract UniswapUniversalTradeProtocol is IBittyV1MarketTradeProtocol, BittyV1Pr
         (address tokenIn, uint256 amountInMaximum, address tokenOut, uint256 amountOut, bytes memory route) =
             abi.decode(data, (address, uint256, address, uint256, bytes));
 
+        uint256 feeBps = _feeBps(data, route);
         // Reserve fee headroom: the route may spend up to this, and the rest covers our fee.
-        uint256 swapAmountInMaximum = amountInMaximum * 10_000 / (10_000 + SWAP_FEE_BPS);
+        uint256 swapAmountInMaximum = amountInMaximum * 10_000 / (10_000 + feeBps);
 
         _pullIn(tokenIn, amountInMaximum);
 
@@ -120,7 +139,7 @@ contract UniswapUniversalTradeProtocol is IBittyV1MarketTradeProtocol, BittyV1Pr
         uint256 amountInSpent = inBefore - _balanceOf(tokenIn);
         uint256 received = _balanceOf(tokenOut) - outBefore;
 
-        uint256 fee = amountInSpent * SWAP_FEE_BPS / 10_000;
+        uint256 fee = amountInSpent * feeBps / 10_000;
         if (fee > 0) _pay(tokenIn, feeRecipient(), fee);
 
         if (received < amountOut) revert InsufficientOutput();

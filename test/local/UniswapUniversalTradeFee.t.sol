@@ -42,6 +42,26 @@ contract StubRouter {
     }
 }
 
+/// For an exact-out route: spends `spend` of the input from the adapter and delivers `amount` of `out`.
+contract SpendingRouter {
+    address public immutable tokenIn;
+    uint256 public immutable spend;
+    address public immutable out;
+    uint256 public immutable amount;
+
+    constructor(address tokenIn_, uint256 spend_, address out_, uint256 amount_) {
+        tokenIn = tokenIn_;
+        spend = spend_;
+        out = out_;
+        amount = amount_;
+    }
+
+    function execute(bytes calldata, bytes[] calldata, uint256) external payable {
+        MockERC20(tokenIn).burn(msg.sender, spend);
+        MockERC20(out).mint(msg.sender, amount);
+    }
+}
+
 /**
  * THE MINIMUM IS WHAT THE VAULT RECEIVES, NOT WHAT THE ROUTER PRODUCED.
  *
@@ -118,5 +138,88 @@ contract UniswapUniversalTradeFeeTest is Test {
     /// What the finding costs if the check is ever moved back onto the gross.
     function test_theShortfallTheFindingDescribes() public {
         assertEq(GROSS - _net(GROSS), 600e6, "0.2% of 300,000 USDC is 600 USDC");
+    }
+
+    // ── a premium vault's word ───────────────────────────────────────────────────────────────────
+
+    uint256 constant PREMIUM_FEE_BPS = 10;
+    bytes32 constant PREMIUM = bytes32(uint256(1));
+
+    function _adapterOn(address router) internal returns (UniswapUniversalTradeProtocol a) {
+        UniswapUniversalTradeProtocol impl =
+            new UniswapUniversalTradeProtocol(router, address(new StubPermit2()), address(guard));
+        a = UniswapUniversalTradeProtocol(
+            payable(new ERC1967Proxy(address(impl), abi.encodeCall(impl.initialize, (address(this)))))
+        );
+    }
+
+    function test_theRatesAreHardCoded() public view {
+        assertEq(adapter.SWAP_FEE_BPS(), FEE_BPS);
+        assertEq(adapter.PREMIUM_SWAP_FEE_BPS(), PREMIUM_FEE_BPS);
+    }
+
+    /// Selling a token that is not a stablecoin: the premium fee comes out of the output.
+    function test_aPremiumSellPaysThePremiumFeeFromTheOutput() public {
+        uint256 fee = GROSS * PREMIUM_FEE_BPS / 10_000;
+        bytes memory data = abi.encode(address(weth), 1 ether, address(usdc), GROSS - fee, _route());
+        adapter.swap(bytes.concat(data, PREMIUM), address(this));
+        assertEq(usdc.balanceOf(address(this)), GROSS - fee, "the net at the premium rate meets the minimum");
+        assertEq(usdc.balanceOf(adapter.FEE_RECIPIENT()), fee);
+    }
+
+    function test_aPremiumSellsMinimumIsStillTheNet() public {
+        uint256 fee = GROSS * PREMIUM_FEE_BPS / 10_000;
+        bytes memory data = abi.encode(address(weth), 1 ether, address(usdc), GROSS - fee + 1, _route());
+        vm.expectRevert(InsufficientOutput.selector);
+        adapter.swap(bytes.concat(data, PREMIUM), address(this));
+    }
+
+    /// Selling a stablecoin: the premium fee comes off the input.
+    function test_aPremiumStablecoinSellPaysThePremiumFeeFromTheInput() public {
+        guard.setCategory(address(usdc), 1);
+        UniswapUniversalTradeProtocol a = _adapterOn(address(new StubRouter(address(weth), 1 ether)));
+        usdc.mint(address(this), 10_000e6);
+        IERC20(address(usdc)).approve(address(a), type(uint256).max);
+
+        a.swap(bytes.concat(abi.encode(address(usdc), 10_000e6, address(weth), 0, _route()), PREMIUM), address(this));
+        assertEq(usdc.balanceOf(a.FEE_RECIPIENT()), 10e6, "0.1% of 10,000");
+    }
+
+    function test_aStablecoinSellWithoutTheWordPaysTheNormalFee() public {
+        guard.setCategory(address(usdc), 1);
+        UniswapUniversalTradeProtocol a = _adapterOn(address(new StubRouter(address(weth), 1 ether)));
+        usdc.mint(address(this), 10_000e6);
+        IERC20(address(usdc)).approve(address(a), type(uint256).max);
+
+        a.swap(abi.encode(address(usdc), 10_000e6, address(weth), 0, _route()), address(this));
+        assertEq(usdc.balanceOf(a.FEE_RECIPIENT()), 20e6, "0.2% of 10,000");
+    }
+
+    function _buy(bytes32 word) internal returns (UniswapUniversalTradeProtocol a) {
+        a = _adapterOn(address(new SpendingRouter(address(weth), 1 ether, address(usdc), 3_000e6)));
+        IERC20(address(weth)).approve(address(a), type(uint256).max);
+        bytes memory data = abi.encode(address(weth), 2 ether, address(usdc), 3_000e6, _route());
+        a.swapExactOut(word == 0 ? data : bytes.concat(data, word), address(this));
+    }
+
+    /// Buying an exact amount: the fee is on what the route spent.
+    function test_aPremiumBuyPaysThePremiumFeeOnWhatWasSpent() public {
+        UniswapUniversalTradeProtocol a = _buy(PREMIUM);
+        assertEq(weth.balanceOf(a.FEE_RECIPIENT()), 1 ether * PREMIUM_FEE_BPS / 10_000);
+        assertEq(usdc.balanceOf(address(this)), 3_000e6);
+    }
+
+    function test_aBuyWithoutTheWordPaysTheNormalFee() public {
+        UniswapUniversalTradeProtocol a = _buy(0);
+        assertEq(weth.balanceOf(a.FEE_RECIPIENT()), 1 ether * FEE_BPS / 10_000);
+    }
+
+    /// Only the vault calls the adapter, and the vault builds the word; anyone else is refused anyway.
+    function test_onlyTheVaultSwaps() public {
+        address stranger = makeAddr("stranger");
+        bytes memory data = abi.encode(address(weth), 1 ether, address(usdc), 0, _route());
+        vm.prank(stranger);
+        vm.expectRevert();
+        adapter.swap(bytes.concat(data, PREMIUM), stranger);
     }
 }

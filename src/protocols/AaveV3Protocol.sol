@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 pragma solidity ^0.8.34;
 
+import {IBittyV1PremiumAware, IBittyV1PremiumYield} from "../interfaces/IBittyV1Premium.sol";
 import {BittyV1ProtocolBase} from "../BittyV1ProtocolBase.sol";
 import {BittyV1YieldFee} from "../BittyV1YieldFee.sol";
 import {IBittyV1Yield, ClaimNotSupported} from "../interfaces/IBittyV1Yield.sol";
@@ -14,7 +15,13 @@ import {SafeERC20} from "openzeppelin-contracts/contracts/token/ERC20/utils/Safe
  * @notice Supplies to Aave V3 on the vault's behalf: the vault holds the aTokens, this clone moves them.
  *         From 1.1.0 it takes Bitty's yield fee (see {BittyV1YieldFee}) in the supplied asset.
  */
-contract AaveV3Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
+contract AaveV3Protocol is
+    IBittyV1Yield,
+    BittyV1ProtocolBase,
+    BittyV1YieldFee,
+    IBittyV1PremiumAware,
+    IBittyV1PremiumYield
+{
     using SafeERC20 for IERC20;
     address public immutable aaveV3;
     address public immutable poolDataProvider;
@@ -31,7 +38,7 @@ contract AaveV3Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     }
 
     function protocolVersion() external pure override returns (uint256) {
-        return 1_002_000; // 1.2.0: collectYieldFee
+        return 1_003_000; // 1.3.0: premium vaults pay the premium yield fee
     }
 
     function _getAToken(address asset) private view returns (address) {
@@ -75,7 +82,7 @@ contract AaveV3Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
             receiptTokenOf[asset] = _getAToken(asset);
         }
         IERC20(asset).safeTransferFrom(msg.sender, address(this), amount);
-        (uint256 gross,) = _openBooks(asset);
+        uint256 gross = _openBooksForDeposit(asset);
         IAavePool pool = IAaveV3(aaveV3).getPool();
         if (IERC20(asset).allowance(address(this), address(pool)) < amount) {
             IERC20(asset).forceApprove(address(pool), type(uint256).max);
@@ -84,18 +91,38 @@ contract AaveV3Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
         _closeDeposit(asset, gross);
     }
 
-    /**
-     * @dev With a fee owed, the clone takes `amount` plus the fee out of Aave to itself and splits it;
-     *      with none, Aave pays `recipient` directly, as before the fee.
-     */
     function withdraw(address asset, uint256 amount, address recipient)
         external
         override
         onlyOwner
         returns (uint256 delivered)
     {
+        return _withdraw(asset, amount, recipient, 0, 0);
+    }
+
+    function premiumWithdraw(address asset, uint256 amount, address recipient, uint64 premiumSince, uint64 premiumUntil)
+        external
+        override
+        onlyOwner
+        returns (uint256 delivered)
+    {
+        return _withdraw(asset, amount, recipient, premiumSince, premiumUntil);
+    }
+
+    function supportsPremium() external pure override returns (bool) {
+        return true;
+    }
+
+    /**
+     * @dev With a fee owed, the clone takes `amount` plus the fee out of Aave to itself and splits it;
+     *      with none, Aave pays `recipient` directly, as before the fee.
+     */
+    function _withdraw(address asset, uint256 amount, address recipient, uint64 since, uint64 until)
+        private
+        returns (uint256 delivered)
+    {
         address aToken = _aToken(asset);
-        (uint256 gross, uint256 owed) = _openBooks(asset);
+        (uint256 gross, uint256 owed) = _openBooks(asset, since, until);
         uint256 due = _feeDue(asset, amount, owed);
         IAavePool pool = IAaveV3(aaveV3).getPool();
         bool all = amount == type(uint256).max;

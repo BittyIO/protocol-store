@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 pragma solidity ^0.8.34;
 
+import {IBittyV1PremiumAware, IBittyV1PremiumYield} from "../interfaces/IBittyV1Premium.sol";
 import {BittyV1ProtocolBase} from "../BittyV1ProtocolBase.sol";
 import {BittyV1YieldFee} from "../BittyV1YieldFee.sol";
 import {IBittyV1Protocol, InvalidAsset} from "../interfaces/IBittyV1Protocol.sol";
@@ -29,7 +30,13 @@ error PsmAssetMismatch();
  *      the adapter is a stateless router and holds nothing between calls.
  */
 /// @dev From 1.1.0 it takes Bitty's yield fee (see {BittyV1YieldFee}) in USDC.
-contract SkyV1EvmProtocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
+contract SkyV1EvmProtocol is
+    IBittyV1Yield,
+    BittyV1ProtocolBase,
+    BittyV1YieldFee,
+    IBittyV1PremiumAware,
+    IBittyV1PremiumYield
+{
     using SafeERC20 for IERC20;
 
     IERC20 public immutable usdc;
@@ -50,14 +57,14 @@ contract SkyV1EvmProtocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee
     }
 
     function protocolVersion() external pure override returns (uint256) {
-        return 1_002_000; // 1.2.0: collectYieldFee
+        return 1_003_000; // 1.3.0: premium vaults pay the premium yield fee
     }
 
     function deposit(address asset, uint256 amount) external override onlyOwner {
         if (asset != address(usdc)) revert InvalidAsset();
 
         usdc.safeTransferFrom(msg.sender, address(this), amount);
-        (uint256 gross,) = _openBooks(asset);
+        uint256 gross = _openBooksForDeposit(asset);
 
         if (usdc.allowance(address(this), address(psm)) < amount) {
             usdc.forceApprove(address(psm), type(uint256).max);
@@ -104,18 +111,38 @@ contract SkyV1EvmProtocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee
         return _net(asset);
     }
 
-    /**
-     * @dev With a fee owed, the PSM pays the clone `amount` plus the fee and the clone splits it; with
-     *      none, it pays `recipient` directly, as before the fee.
-     */
     function withdraw(address asset, uint256 amount, address recipient)
         external
         override
         onlyOwner
         returns (uint256 delivered)
     {
+        return _withdraw(asset, amount, recipient, 0, 0);
+    }
+
+    function premiumWithdraw(address asset, uint256 amount, address recipient, uint64 premiumSince, uint64 premiumUntil)
+        external
+        override
+        onlyOwner
+        returns (uint256 delivered)
+    {
+        return _withdraw(asset, amount, recipient, premiumSince, premiumUntil);
+    }
+
+    function supportsPremium() external pure override returns (bool) {
+        return true;
+    }
+
+    /**
+     * @dev With a fee owed, the PSM pays the clone `amount` plus the fee and the clone splits it; with
+     *      none, it pays `recipient` directly, as before the fee.
+     */
+    function _withdraw(address asset, uint256 amount, address recipient, uint64 since, uint64 until)
+        private
+        returns (uint256 delivered)
+    {
         if (asset != address(usdc)) revert InvalidAsset();
-        (uint256 gross, uint256 owed) = _openBooks(asset);
+        (uint256 gross, uint256 owed) = _openBooks(asset, since, until);
         uint256 due = _feeDue(asset, amount, owed);
         address payee = due == 0 ? recipient : address(this);
         uint256 out;

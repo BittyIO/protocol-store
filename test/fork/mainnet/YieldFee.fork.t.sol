@@ -412,7 +412,7 @@ contract YieldFeeUpgradeFork is YieldFeeHelpers {
 
         UUPSUpgradeable(address(clone))
             .upgradeToAndCall(address(new AaveV3Protocol(mainnet.AAVE_V3, mainnet.POOL_DATA_PROVIDER)), "");
-        assertEq(clone.versionName(), "1.2.0");
+        assertEq(clone.versionName(), "1.3.0");
         assertEq(clone.owner(), address(this), "owner kept");
         assertEq(clone.receiptTokenOf(address(usdc)), address(aUsdc), "old storage kept");
         assertEq(clone.feeOwed(address(usdc)), 0, "nothing owed on earnings before the fee");
