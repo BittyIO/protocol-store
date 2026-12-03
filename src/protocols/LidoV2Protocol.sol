@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 pragma solidity ^0.8.34;
 
+import {IBittyV1PremiumAware, IBittyV1PremiumYield} from "../interfaces/IBittyV1Premium.sol";
 import {BittyV1ProtocolBase} from "../BittyV1ProtocolBase.sol";
 import {BittyV1YieldFee} from "../BittyV1YieldFee.sol";
 import {IBittyV1Protocol, InvalidAsset} from "../interfaces/IBittyV1Protocol.sol";
@@ -20,7 +21,13 @@ error WETHBalanceNotEnough();
  *         share of the fee is paid in ETH (as WETH) when it is claimed, in proportion to what Lido
  *         pays out for it. Requests made before 1.1.0 carry no fee.
  */
-contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
+contract LidoV2Protocol is
+    IBittyV1Yield,
+    BittyV1ProtocolBase,
+    BittyV1YieldFee,
+    IBittyV1PremiumAware,
+    IBittyV1PremiumYield
+{
     using SafeERC20 for IERC20;
     using EnumerableSet for EnumerableSet.UintSet;
     EnumerableSet.UintSet private _unstakeRequests;
@@ -28,7 +35,7 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     IUnstETH public immutable unstETH;
     WETH public immutable weth;
 
-    mapping(address => address) public receiptTokenOf;
+    mapping(address => address) private _retiredReceiptTokenOf;
 
     constructor(address stETH_, address unstETH_, address weth_) {
         stETH = IStETH(stETH_);
@@ -41,7 +48,11 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
     }
 
     function protocolVersion() external pure override returns (uint256) {
-        return 1_001_000; // 1.1.0: the yield fee
+        return 1_003_000; // 1.3.0: premium vaults pay the premium yield fee
+    }
+
+    function receiptTokenOf(address asset) external view returns (address) {
+        return asset == address(weth) ? address(stETH) : address(0);
     }
 
     receive() external payable {}
@@ -51,6 +62,14 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
      */
     function _minFee(address) internal pure override returns (uint256) {
         return 0.1 ether;
+    }
+
+    function _holder() internal view override returns (address) {
+        return owner();
+    }
+
+    function _receiptToken(address) internal view override returns (address) {
+        return address(stETH);
     }
 
     function _gross(address) internal view override returns (uint256) {
@@ -65,11 +84,8 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
             revert WETHBalanceNotEnough();
         }
         IERC20(address(weth)).safeTransferFrom(msg.sender, address(this), amount);
-        (uint256 gross,) = _openBooks(asset);
+        uint256 gross = _openBooksForDeposit(asset);
 
-        if (receiptTokenOf[asset] == address(0)) {
-            receiptTokenOf[asset] = address(stETH);
-        }
         weth.withdraw(amount);
         uint256 stETHBefore = stETH.balanceOf(address(this));
         stETH.submit{value: amount}(address(this));
@@ -94,21 +110,41 @@ contract LidoV2Protocol is IBittyV1Yield, BittyV1ProtocolBase, BittyV1YieldFee {
         return _unstakeRequests.values();
     }
 
-    /**
-     * @dev Requests `amount` plus the fee owed (all of it for the maximum), and records the request's
-     *      share of the fee for {claimWithdrawals}.
-     */
     function withdraw(address asset, uint256 amount, address recipient)
         external
         override
         onlyOwner
         returns (uint256 delivered)
     {
+        return _withdraw(asset, amount, recipient, 0, 0);
+    }
+
+    function premiumWithdraw(address asset, uint256 amount, address recipient, uint64 premiumSince, uint64 premiumUntil)
+        external
+        override
+        onlyOwner
+        returns (uint256 delivered)
+    {
+        return _withdraw(asset, amount, recipient, premiumSince, premiumUntil);
+    }
+
+    function supportsPremium() external pure override returns (bool) {
+        return true;
+    }
+
+    /**
+     * @dev Requests `amount` plus the fee owed (all of it for the maximum), and records the request's
+     *      share of the fee for {claimWithdrawals}.
+     */
+    function _withdraw(address asset, uint256 amount, address recipient, uint64 since, uint64 until)
+        private
+        returns (uint256 delivered)
+    {
         if (recipient != owner()) revert WithdrawToNotSupported();
         if (asset != address(weth)) {
             revert InvalidAsset();
         }
-        (uint256 gross, uint256 owed) = _openBooks(asset);
+        (uint256 gross, uint256 owed) = _openBooks(asset, since, until);
         uint256 due = _feeDue(asset, amount, owed);
         if (amount == type(uint256).max) {
             amount = IERC20(address(stETH)).balanceOf(msg.sender);

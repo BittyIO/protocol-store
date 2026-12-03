@@ -65,6 +65,9 @@ contract SunStubRouter {
  */
 contract SunSwapUniversalTradeProtocolTest is Test {
     uint256 constant FEE_BPS = 20;
+    uint256 constant PREMIUM_FEE_BPS = 10;
+    // The word a premium vault appends to the swap data it builds (vault 1.3.0).
+    bytes32 constant PREMIUM = bytes32(uint256(1));
 
     address feeTo = makeAddr("tron fee collector");
     MockERC20 sun;
@@ -172,5 +175,47 @@ contract SunSwapUniversalTradeProtocolTest is Test {
         assertEq(usdt.balanceOf(feeTo), fee);
         assertEq(before - usdt.balanceOf(address(this)), spent + fee);
         assertEq(usdt.balanceOf(address(adapter)), 0);
+    }
+
+    // ---- premium (vault 1.3.0): the inherited swap word works with TRON USDT's payouts ----
+
+    function test_aPremiumBuyOfTronUsdtPaysHalfTheFee() public {
+        uint256 gross = 1_000e6;
+        router.set(address(sun), 10e18, address(usdt), gross);
+        uint256 fee = gross * PREMIUM_FEE_BPS / 10_000;
+
+        uint256 before = usdt.balanceOf(address(this));
+        bytes memory data = abi.encode(address(sun), 10e18, address(usdt), gross - fee, _route());
+        adapter.swap(bytes.concat(data, PREMIUM), address(this));
+
+        assertEq(usdt.balanceOf(address(this)) - before, gross - fee);
+        assertEq(usdt.balanceOf(feeTo), fee, "0.1% to the TRON recipient");
+        assertEq(usdt.balanceOf(address(adapter)), 0);
+    }
+
+    function test_aPremiumSaleOfTronUsdtPaysHalfTheFeeFromTheInput() public {
+        uint256 amountIn = 1_000e6;
+        router.set(address(usdt), 900e6, address(sun), 5e18);
+        adapter.swap(
+            bytes.concat(abi.encode(address(usdt), amountIn, address(sun), 5e18, _route()), PREMIUM), address(this)
+        );
+        assertEq(usdt.balanceOf(feeTo), amountIn * PREMIUM_FEE_BPS / 10_000);
+        assertEq(usdt.balanceOf(address(adapter)), 0);
+    }
+
+    function test_aPremiumExactOutInTronUsdtPaysHalfTheFeeOnWhatWasSpent() public {
+        uint256 spent = 800e6;
+        router.set(address(usdt), spent, address(sun), 4e18);
+        uint256 before = usdt.balanceOf(address(this));
+        adapter.swapExactOut(
+            bytes.concat(abi.encode(address(usdt), 1_002e6, address(sun), 4e18, _route()), PREMIUM), address(this)
+        );
+        uint256 fee = spent * PREMIUM_FEE_BPS / 10_000;
+        assertEq(usdt.balanceOf(feeTo), fee);
+        assertEq(before - usdt.balanceOf(address(this)), spent + fee);
+    }
+
+    function test_isTheUniswapPremiumRelease() public view {
+        assertEq(adapter.protocolVersion(), 1_001_000);
     }
 }

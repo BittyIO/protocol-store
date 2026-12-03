@@ -10,6 +10,7 @@ import {IERC1271} from "../../libs/cow/IERC1271.sol";
 import {ECDSA} from "openzeppelin-contracts/contracts/utils/cryptography/ECDSA.sol";
 import {SignatureChecker} from "openzeppelin-contracts/contracts/utils/cryptography/SignatureChecker.sol";
 import {Strings} from "openzeppelin-contracts/contracts/utils/Strings.sol";
+import {BittyV1PremiumFee} from "../../BittyV1PremiumFee.sol";
 
 /**
  * @title CoWSwapV1Protocol
@@ -55,14 +56,25 @@ contract CoWSwapV1Protocol is IERC1271, BittyV1IntentProtocolBase {
     bytes32 public constant APP_DATA = 0xdc3a3d5d20e095878083b7fda31de8c1dcd7506cce70648ceff6e983235c5332;
     address public constant PARTNER_FEE_RECIPIENT = 0xF0E7f6998B362BD15CF819C7EBfcaCe8865FECA0;
 
-    // Fee-bearing appData for TWAP part orders, split around a per-schedule salt placed in the free-form
-    // `environment` field. The partnerFee block is identical to APP_DATA's, so a TWAP part carries the same
-    // 0.2% fee, while distinct salts keep concurrent same-token TWAPs' part UIDs unique and let the
-    // off-chain layer group parts by schedule. The signer passes the salt in the signature payload; the
-    // clone recomputes twapAppData(salt) and requires the signed order to carry exactly that.
-    string private constant TWAP_APP_DATA_PREFIX = '{"appCode":"BittyVault","environment":"';
-    string private constant TWAP_APP_DATA_SUFFIX =
-        '","metadata":{"partnerFee":{"bps":20,"recipient":"0xF0E7f6998B362BD15CF819C7EBfcaCe8865FECA0"}},"version":"1.3.0"}';
+    uint256 public constant PARTNER_FEE_BPS = 20;
+    uint256 public constant PREMIUM_PARTNER_FEE_BPS = 10;
+
+    // A premium vault's orders carry the same appData at {PREMIUM_PARTNER_FEE_BPS}, so APP_DATA is
+    // the hash for a vault that is not premium only; {appData} is the one this clone's vault must carry.
+    // keccak256('{"appCode":"BittyVault","metadata":{"partnerFee":{"bps":10,"recipient":"0xF0E7f6998B362BD15CF819C7EBfcaCe8865FECA0"}},"version":"1.3.0"}')
+    bytes32 public constant PREMIUM_APP_DATA = 0x66ac74f1b401d874ac870ed5e3d6acfd614ea17c8fd823079783f32060cbe5fe;
+
+    // The full JSON, for {fullAppData} and TWAP parts, is built from these pieces, which give
+    // APP_DATA's and PREMIUM_APP_DATA's exact bytes.
+    string private constant APP_DATA_HEAD = '{"appCode":"BittyVault"';
+    string private constant APP_DATA_FEE = ',"metadata":{"partnerFee":{"bps":';
+    string private constant APP_DATA_TAIL =
+        ',"recipient":"0xF0E7f6998B362BD15CF819C7EBfcaCe8865FECA0"}},"version":"1.3.0"}';
+
+    // TWAP part orders put a per-schedule salt in the free-form `environment` field, so concurrent
+    // same-token TWAPs' part UIDs stay unique and the off-chain layer can group parts by schedule. The
+    // signer passes the salt in the signature payload; the clone recomputes twapAppData(salt) and
+    // requires the signed order to carry exactly that.
 
     // EIP-712 type hash for CoW's batch order cancellation, signed off-chain to soft-cancel orders.
     bytes32 private constant CANCELLATIONS_TYPE_HASH = keccak256("OrderCancellations(bytes[] orderUids)");
@@ -124,7 +136,7 @@ contract CoWSwapV1Protocol is IERC1271, BittyV1IntentProtocolBase {
     }
 
     function protocolVersion() external pure override returns (uint256) {
-        return 1_000_004; // 1.0.4: signers sign a Bitty VaultOrder, never a bare CoW order digest
+        return 1_001_000; // 1.1.0: a premium vault's orders carry its premium partner fee
     }
 
     function spender() external view override returns (address) {
@@ -228,12 +240,32 @@ contract CoWSwapV1Protocol is IERC1271, BittyV1IntentProtocolBase {
         return keccak256(abi.encodePacked(hashedUids));
     }
 
-    function twapFullAppData(uint256 salt) public pure returns (string memory) {
-        return string.concat(TWAP_APP_DATA_PREFIX, salt.toString(), TWAP_APP_DATA_SUFFIX);
+    /**
+     * Read when an order is checked, which may be long after it was signed: an order signed at one
+     * rate stops being fillable once the vault's premium starts or ends, and has to be signed again.
+     */
+    function partnerFeeBps() public view returns (uint256) {
+        return BittyV1PremiumFee.isPremium(owner()) ? PREMIUM_PARTNER_FEE_BPS : PARTNER_FEE_BPS;
     }
 
-    function twapAppData(uint256 salt) public pure returns (bytes32) {
+    function fullAppData() public view returns (string memory) {
+        return _fullAppData("", partnerFeeBps());
+    }
+
+    function appData() public view returns (bytes32) {
+        return BittyV1PremiumFee.isPremium(owner()) ? PREMIUM_APP_DATA : APP_DATA;
+    }
+
+    function twapFullAppData(uint256 salt) public view returns (string memory) {
+        return _fullAppData(string.concat(',"environment":"', salt.toString(), '"'), partnerFeeBps());
+    }
+
+    function twapAppData(uint256 salt) public view returns (bytes32) {
         return keccak256(bytes(twapFullAppData(salt)));
+    }
+
+    function _fullAppData(string memory environment, uint256 bps) private pure returns (string memory) {
+        return string.concat(APP_DATA_HEAD, environment, APP_DATA_FEE, bps.toString(), APP_DATA_TAIL);
     }
 
     function twapDigest(TwapOrder memory p) public view returns (bytes32) {
@@ -257,10 +289,10 @@ contract CoWSwapV1Protocol is IERC1271, BittyV1IntentProtocolBase {
      * @notice Validate a gasless, off-chain-signed CoW LIMIT order. External so {isValidSignature} can reach
      *         it via a self staticcall and treat any revert as "not signable". `signature` is
      *         abi.encode(GPv2Order.Data order, bytes signerSignature, uint256 appDataSalt); appDataSalt must
-     *         be 0 (a limit order carries APP_DATA — TWAP parts go through {validateOffchainTwapPart}).
+     *         be 0 (a limit order carries {appData} — TWAP parts go through {validateOffchainTwapPart}).
      * @dev  1. the carried order must hash (under the settlement domain) to exactly `hash` — a tampered
      *          field changes the hash and fails;
-     *       2. it must settle to the vault (receiver == owner()), carry the fee-bearing APP_DATA, be
+     *       2. it must settle to the vault (receiver == owner()), carry the fee-bearing {appData}, be
      *          fill-or-kill ERC-20/ERC-20 with feeAmount 0, and not be expired;
      *       3. the signer of its {vaultOrderDigest} ({_signerOf}) must be authorized by the vault for this
      *          exact trade (a pure view, so no reservation is written and nothing can leak).
@@ -273,7 +305,7 @@ contract CoWSwapV1Protocol is IERC1271, BittyV1IntentProtocolBase {
         if (GPv2Order.hash(order, settlement.domainSeparator()) != hash) return INVALID;
         if (_isCancelled(hash)) return INVALID;
         if (order.receiver != owner()) return INVALID;
-        if (order.appData != APP_DATA) return INVALID;
+        if (order.appData != appData()) return INVALID;
         if (order.feeAmount != 0) return INVALID;
         if (order.partiallyFillable) return INVALID;
         if (order.sellTokenBalance != GPv2Order.BALANCE_ERC20) return INVALID;

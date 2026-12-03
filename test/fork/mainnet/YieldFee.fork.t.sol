@@ -86,6 +86,68 @@ contract YieldFeeAaveFork is YieldFeeHelpers {
         assertGt(gain, 1_000e6, "a year on Aave earns something");
     }
 
+    function test_anyoneCollectsTheFeeOwedInATokens() public {
+        _earn();
+        uint256 owed = aave.feeOwed(address(usdc));
+        uint256 net = aave.getBalance(address(usdc));
+        uint256 c0 = aUsdc.balanceOf(COLLECTOR);
+
+        vm.prank(makeAddr("anyone"));
+        uint256 moved = aave.collectYieldFee(address(usdc));
+
+        assertApproxEqAbs(moved, owed, 1, "aTokens worth the fee");
+        assertApproxEqAbs(aUsdc.balanceOf(COLLECTOR) - c0, owed, 2, "to the collector");
+        assertEq(aave.feeOwed(address(usdc)), 0, "gain settled");
+        assertApproxEqAbs(aave.getBalance(address(usdc)), net, 2, "the vault's net balance is unchanged");
+        assertApproxEqAbs(aave.principalOf(address(usdc)), aUsdc.balanceOf(address(this)), 2);
+    }
+
+    function test_collectRefusesWhenNothingIsOwed() public {
+        vm.expectRevert(BittyV1YieldFee.NoYieldFeeOwed.selector);
+        aave.collectYieldFee(address(usdc));
+    }
+
+    function test_collectTakesEvenAFeeBelowTheWithdrawalMinimum() public {
+        vm.warp(block.timestamp + 7 days);
+        uint256 owed = aave.feeOwed(address(usdc));
+        assertGt(owed, 0);
+        assertLt(owed, 100e6, "below what a partial withdrawal would pay");
+        uint256 c0 = aUsdc.balanceOf(COLLECTOR);
+        aave.collectYieldFee(address(usdc));
+        assertApproxEqAbs(aUsdc.balanceOf(COLLECTOR) - c0, owed, 2);
+        assertEq(aave.feeOwed(address(usdc)), 0);
+    }
+
+    function test_collectTwiceTakesNothingMore() public {
+        _earn();
+        aave.collectYieldFee(address(usdc));
+        vm.expectRevert(BittyV1YieldFee.NoYieldFeeOwed.selector);
+        aave.collectYieldFee(address(usdc));
+    }
+
+    function test_collectNeedsTheAllowanceTheVaultGrantsAtItsFirstWithdrawal() public {
+        aUsdc.approve(address(aave), 0);
+        _earn();
+        vm.expectRevert();
+        aave.collectYieldFee(address(usdc));
+    }
+
+    function test_aWithdrawalAfterACollectionPaysNoFeeAgain() public {
+        _earn();
+        aave.collectYieldFee(address(usdc));
+        uint256 c0 = usdc.balanceOf(COLLECTOR);
+        assertEq(aave.withdraw(address(usdc), 10_000e6, payee), 10_000e6);
+        assertEq(usdc.balanceOf(payee), 10_000e6);
+        assertEq(usdc.balanceOf(COLLECTOR), c0, "already collected");
+    }
+
+    function test_afterACollectionOnlyNewEarningsOwe() public {
+        _earn();
+        aave.collectYieldFee(address(usdc));
+        uint256 gain = _earn();
+        assertApproxEqAbs(aave.feeOwed(address(usdc)), _fee(gain), 2);
+    }
+
     function test_freshDepositOwesNothing() public view {
         assertEq(aave.feeOwed(address(usdc)), 0);
         assertApproxEqAbs(aave.principalOf(address(usdc)), 100_000e6, 2);
@@ -350,7 +412,7 @@ contract YieldFeeUpgradeFork is YieldFeeHelpers {
 
         UUPSUpgradeable(address(clone))
             .upgradeToAndCall(address(new AaveV3Protocol(mainnet.AAVE_V3, mainnet.POOL_DATA_PROVIDER)), "");
-        assertEq(clone.versionName(), "1.1.0");
+        assertEq(clone.versionName(), "1.3.0");
         assertEq(clone.owner(), address(this), "owner kept");
         assertEq(clone.receiptTokenOf(address(usdc)), address(aUsdc), "old storage kept");
         assertEq(clone.feeOwed(address(usdc)), 0, "nothing owed on earnings before the fee");
@@ -384,6 +446,20 @@ contract YieldFeeSkyFork is YieldFeeHelpers {
         sky.deposit(address(usdc), 100_000e6);
         IERC20(mainnet.S_USDS).approve(address(sky), type(uint256).max);
         vm.warp(block.timestamp + 365 days);
+    }
+
+    function test_anyoneCollectsTheFeeOwedInSUsds() public {
+        IERC20 sUsds = IERC20(mainnet.S_USDS);
+        uint256 owed = sky.feeOwed(address(usdc));
+        uint256 net = sky.getBalance(address(usdc));
+        uint256 c0 = sUsds.balanceOf(COLLECTOR);
+
+        vm.prank(makeAddr("anyone"));
+        uint256 moved = sky.collectYieldFee(address(usdc));
+
+        assertEq(sUsds.balanceOf(COLLECTOR) - c0, moved, "sUSDS to the collector");
+        assertEq(sky.feeOwed(address(usdc)), 0, "gain settled");
+        assertApproxEqAbs(sky.getBalance(address(usdc)), net, 2, "the vault's net balance is unchanged");
     }
 
     function test_withdrawPaysRecipientExactlyAndTheCollectorTheFee() public {
@@ -446,6 +522,19 @@ contract YieldFeeLidoFork is YieldFeeHelpers {
         vm.prank(h);
         (bool ok,) = mainnet.STETH.call{value: 4.5 ether}("");
         require(ok, "stake for stETH");
+    }
+
+    function test_anyoneCollectsTheFeeOwedInStEth() public {
+        uint256 owed = lido.feeOwed(address(weth));
+        uint256 net = lido.getBalance(address(weth));
+        uint256 c0 = stETH.balanceOf(COLLECTOR);
+
+        vm.prank(makeAddr("anyone"));
+        lido.collectYieldFee(address(weth));
+
+        assertApproxEqAbs(stETH.balanceOf(COLLECTOR) - c0, owed, 3, "stETH to the collector");
+        assertEq(lido.feeOwed(address(weth)), 0, "gain settled");
+        assertApproxEqAbs(lido.getBalance(address(weth)), net, 3, "the vault's net balance is unchanged");
     }
 
     function test_feeIsPaidInEthWhenTheWithdrawalIsClaimed() public {

@@ -69,7 +69,10 @@ contract SunSwapProbe {
         usd.approve(address(adapter), usdIn);
         uint256 trxBefore = address(this).balance;
         feeBefore = usd.balanceOf(feeTo);
-        adapter.swap(abi.encode(usdt, usdIn, address(0), uint256(1), UniversalRoute.encode(hex"080c", inputs, block.timestamp)), address(this));
+        adapter.swap(
+            abi.encode(usdt, usdIn, address(0), uint256(1), UniversalRoute.encode(hex"080c", inputs, block.timestamp)),
+            address(this)
+        );
         r[2] = address(this).balance - trxBefore; // TRX received, net
         r[3] = usd.balanceOf(feeTo) - feeBefore; // USDT fee from the input
         r[4] = usd.balanceOf(address(this)); // USDT left with the "vault": 0 when the route spent it all

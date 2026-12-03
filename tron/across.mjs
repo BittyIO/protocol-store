@@ -5,7 +5,8 @@
 //                           [--vault-factory T…] [--vault-initcode-hash 0x…] [--register] [--dry-run]
 //   node across.mjs routes  --network mainnet [--guard T…] [--set] [--dry-run]
 //                                       show the guard's Across routes out of TRON; --set marks USDT
-//                                       bridgeable and writes the missing routes
+//                                       bridgeable, writes the missing routes and marks each route's
+//                                       chain as EVM (vault 1.2.1's any-EVM-chain payees need it)
 //   node across.mjs status  --network mainnet
 //
 // Mainnet only: Across has no SpokePool on Nile (docs.across.to/chains-and-contracts lists none).
@@ -39,6 +40,10 @@ const ASSET_BRIDGEABLE = 8;
 const MAX_COST_BPS = 100;
 const LINEAGE = keccak256(toUtf8Bytes("bitty.adapter.across.bridge"));
 const ROUTE_KEY = keccak256(toUtf8Bytes("bitty.bridge.across.route"));
+// The vault's EVM_CHAIN_KEY (Constants.sol): a vault pays an any-EVM-chain payee on a chain only once
+// the guard marks it 1 under keccak256(abi.encode(EVM_CHAIN_KEY, chainId)).
+const EVM_CHAIN_KEY = keccak256(toUtf8Bytes("bitty.chain.evm"));
+const evmChainKey = (chainId) => keccak256(abi.encode(["bytes32", "uint256"], [EVM_CHAIN_KEY, chainId]));
 const NAME = "TronAcrossBridgeProtocol";
 
 const NETWORKS = {
@@ -49,12 +54,12 @@ const NETWORKS = {
     wtrx: "TNUC9Qb1rRpS5CbWLmNMxXBjyFoydXjWFR",
     usdt: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
     guard: "0xf022C72D48c2E3B81731dbA6649BF780302c0035", // TXrvqX2YMe7N7Muiaxuu2Fs1smTB4sSR3n, deployed 2026-11-22
-    feeRecipient: "TODO", // pass --fee-recipient: mainnet's fee collector is not decided
+    feeRecipient: "TBhJVW1mRTVyyNVbhpCyVVgSAVrP5vaS2o", // decided 2026-11-22: the deployer, as SunSwap's
     // The TRON vault factory and its proxy init-code hash: the adapter checks a vault is the factory's
-    // CREATE2 of the creation owner a bridge names. Nile's hash is 0x5218…4fbd; mainnet's factory
-    // has not been deployed yet.
-    vaultFactory: "TODO",
-    vaultInitCodeHash: "TODO",
+    // CREATE2 of the creation owner a bridge names (vault repo tron/, mainnet plan 2026-11-22; the
+    // factory's own vaultAddress() matches this hash on chain).
+    vaultFactory: "TH9QaqjfK9Yutk2suGzoE9sFXzYGj6y5dk", // 0x4eB6…291F, deployed 2026-11-22
+    vaultInitCodeHash: "0xa2268803d8f227cb4a2a12b068deee34869044ce8ceb1d3d6bbfdcca0a33a151",
     feeLimitTrx: 1_000,
     // TRON USDT (6 decimals) to each chain's USDT.
     routes: [
@@ -132,6 +137,17 @@ function artifact(file, contract) {
   return { abi: json.abi ?? [], bytecode: json.bytecode.object };
 }
 
+/** The release the source builds: the TRON adapter's own protocolVersion(), or the EVM one it inherits. */
+function sourceVersion() {
+  for (const file of [`${NAME}.sol`, "AcrossBridgeProtocol.sol"]) {
+    const src = readFileSync(join(repo, "src", "protocols", file), "utf8");
+    const m = src.match(/function protocolVersion\(\)[^{]*\{\s*return\s+([0-9_]+);/);
+    if (m) return BigInt(m[1].replaceAll("_", ""));
+  }
+  throw new Error(`protocolVersion() not found in ${NAME}.sol or AcrossBridgeProtocol.sol`);
+}
+const versionName = (v) => `${v / 1_000_000n}.${(v / 1_000n) % 1_000n}.${v % 1_000n}`;
+
 /** The adapter's routeKey and packRoute, so routes can be read and set before it is deployed. */
 const routeKey = (inputToken, chainId) =>
   keccak256(abi.encode(["bytes32", "address", "uint256"], [ROUTE_KEY, inputToken, chainId]));
@@ -171,9 +187,17 @@ async function deploy() {
   const impl = artifact(`${NAME}.sol`, NAME);
 
   let address = state[NAME];
+  const built = sourceVersion();
   if (address && (await chain.hasCode(address))) {
-    console.log(`${NAME} already at ${both(address)}`);
-  } else {
+    const live = BigInt(await chain.read(address, "function protocolVersion() view returns (uint256)"));
+    // A recorded adapter older than the source is the previous release: deploy the new one beside it
+    // rather than report the old one as done (a vault moves to it by upgradeProtocol).
+    if (live < built) {
+      console.log(`${NAME} ${versionName(live)} at ${both(address)} is older than the source's ${versionName(built)}`);
+      address = undefined;
+    } else console.log(`${NAME} ${versionName(live)} already at ${both(address)}`);
+  }
+  if (!address) {
     const args = abi
       .encode(["address", "address", "address", "address", "bytes32"], [spokePool, guard, recipient, factory, initCodeHash])
       .slice(2);
@@ -246,6 +270,13 @@ async function routes() {
     if (!ok) missing.push({ key, want, r });
   }
 
+  for (const r of network.routes) {
+    const key = evmChainKey(r.chainId);
+    const ok = BigInt(await chain.read(guard, "function getUint(bytes32) view returns (uint256)", [key])) === 1n;
+    console.log(`${ok ? "set    " : "MISSING"}  ${r.name.padEnd(10)} marked EVM (${r.chainId})`);
+    if (!ok) missing.push({ key, want: 1n, r, label: `${r.name} marked EVM` });
+  }
+
   if (bridgeable && missing.length === 0) return;
   if (!values.set) {
     console.log("\nrerun with --set (ASSET_MANAGER_ROLE and CONFIG_MANAGER_ROLE key), or submit on", both(guard));
@@ -262,7 +293,7 @@ async function routes() {
   if (missing.length) await requireRole(guard, "CONFIG_MANAGER_ROLE");
   for (const m of missing) {
     await chain.send(guard, "function setUint(bytes32,uint256)", [m.key, m.want], {
-      label: `guard.setUint USDT -> ${m.r.name}`,
+      label: `guard.setUint ${m.label ?? `USDT -> ${m.r.name}`}`,
     });
   }
 }

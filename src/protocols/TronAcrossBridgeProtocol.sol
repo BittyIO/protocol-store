@@ -5,6 +5,7 @@ import {AcrossBridgeProtocol, BridgeDestinationUnsupported} from "./AcrossBridge
 import {ZeroFeeRecipient} from "./SunSwapUniversalTradeProtocol.sol";
 import {TRC20Transfer} from "../libs/tron/TRC20Transfer.sol";
 import {IERC20} from "openzeppelin-contracts/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "openzeppelin-contracts/contracts/token/ERC20/utils/SafeERC20.sol";
 
 /**
  * @title TronAcrossBridgeProtocol
@@ -23,12 +24,19 @@ import {IERC20} from "openzeppelin-contracts/contracts/token/ERC20/IERC20.sol";
  *        argument and {feeRecipient} returns it. The inherited {FEE_RECIPIENT} constant still reads the
  *        EVM address; it is not used here.
  *      - TOKEN TRANSFERS go through {TRC20Transfer}: TRON USDT's `transfer` returns false on success.
- *        Its `transferFrom` and `approve` return true, so the pull from the vault and the SpokePool's
- *        allowance are unchanged.
+ *        Its `transferFrom` and `approve` return true, so the pull from the vault is unchanged.
+ *      - THE SPOKEPOOL'S ALLOWANCE STANDS. The EVM adapter approves each deposit and clears what is
+ *        left; on TRON each USDT approve costs ~100,000 energy (USDT runs at the chain's 4.4x
+ *        surcharge), so this one approves without limit the first time a token needs it and keeps
+ *        it. The adapter holds a token only inside a bridge: it pulls `amount`, pays the fee, and
+ *        the SpokePool pulls the rest in the same call. So the standing allowance reaches nothing
+ *        at rest; a token sent to the adapter by mistake is all it could ever reach.
  *      - THE NATIVE COIN is TRX, 6 decimals, wrapped by the SpokePool as WTRX.
  *      Same lineage as the EVM adapter: TRON's guard lists only this one.
  */
 contract TronAcrossBridgeProtocol is AcrossBridgeProtocol {
+    using SafeERC20 for IERC20;
+
     address private immutable _feeRecipient;
 
     constructor(
@@ -45,6 +53,13 @@ contract TronAcrossBridgeProtocol is AcrossBridgeProtocol {
         _feeRecipient = feeRecipient_;
     }
 
+    /**
+     * @dev 1.3.1: the EVM release's 1.3.0 with the standing SpokePool allowance.
+     */
+    function protocolVersion() external pure override returns (uint256) {
+        return 1_003_001;
+    }
+
     function feeRecipient() public view override returns (address) {
         return _feeRecipient;
     }
@@ -52,6 +67,16 @@ contract TronAcrossBridgeProtocol is AcrossBridgeProtocol {
     function _transferToken(address token, address to, uint256 amount) internal override {
         TRC20Transfer.safeTransfer(IERC20(token), to, amount);
     }
+
+    /// Re-approved only once an allowance runs below a deposit: never with TRON USDT, which does not
+    /// spend down an unlimited allowance.
+    function _approveSpokePool(address token, uint256 deposit) internal override {
+        if (IERC20(token).allowance(address(this), spokePool) < deposit) {
+            IERC20(token).forceApprove(spokePool, type(uint256).max);
+        }
+    }
+
+    function _clearSpokePoolAllowance(address) internal override {}
 
     function _onTron() internal pure override returns (bool) {
         return true;

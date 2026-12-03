@@ -228,6 +228,15 @@ async function route() {
 
 // ---------------------------------------------------------------- deploy
 
+/** The release the source builds: UniswapUniversalTradeProtocol's protocolVersion(), which SunSwap inherits. */
+function sourceVersion() {
+  const src = readFileSync(join(repo, "src", "protocols", "UniswapUniversalTradeProtocol.sol"), "utf8");
+  const m = src.match(/function protocolVersion\(\)[^{]*\{\s*return\s+([0-9_]+);/);
+  if (!m) throw new Error("protocolVersion() not found in UniswapUniversalTradeProtocol.sol");
+  return BigInt(m[1].replaceAll("_", ""));
+}
+const versionName = (v) => `${v / 1_000_000n}.${(v / 1_000n) % 1_000n}.${v % 1_000n}`;
+
 async function deploy() {
   const guard = configured("guard");
   const recipient = feeRecipient();
@@ -237,9 +246,17 @@ async function deploy() {
   const [router, permit2] = [configured("router"), configured("permit2")];
 
   let address = state[NAME];
+  const built = sourceVersion();
   if (address && (await chain.hasCode(address))) {
-    console.log(`${NAME} already at ${both(address)}`);
-  } else {
+    const live = BigInt(await chain.read(address, "function protocolVersion() view returns (uint256)"));
+    // A recorded adapter older than the source is the previous release: deploy the new one beside it
+    // rather than report the old one as done (a vault moves to it by upgradeProtocol).
+    if (live < built) {
+      console.log(`${NAME} ${versionName(live)} at ${both(address)} is older than the source's ${versionName(built)}`);
+      address = undefined;
+    } else console.log(`${NAME} ${versionName(live)} already at ${both(address)}`);
+  }
+  if (!address) {
     const args = AbiCoder.defaultAbiCoder()
       .encode(["address", "address", "address", "address"], [router, permit2, guard, recipient])
       .slice(2);

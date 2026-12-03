@@ -72,6 +72,22 @@ contract ProtocolUpgradeTest is Test {
         assertEq(adapter.owner(), vault, "owner lost across upgrade");
     }
 
+    function test_lidoReceiptTokenIgnoresAStaleCache() public {
+        address oldStETH = makeAddr("oldStETH");
+        address stETH = makeAddr("stETH");
+        address weth = makeAddr("weth");
+        LidoV2Protocol lido = LidoV2Protocol(
+            payable(new ERC1967Proxy(
+                    address(new LidoV2Protocol(stETH, address(2), weth)),
+                    abi.encodeCall(BittyV1ProtocolBase.initialize, (vault))
+                ))
+        );
+        vm.store(address(lido), keccak256(abi.encode(weth, uint256(3))), bytes32(uint256(uint160(oldStETH))));
+
+        assertEq(lido.receiptTokenOf(weth), stETH, "stale cache read");
+        assertEq(lido.receiptTokenOf(stETH), address(0));
+    }
+
     function test_addressIsStableAcrossUpgrade() public {
         address before = address(adapter);
         vm.prank(vault);
@@ -138,7 +154,7 @@ contract ProtocolUpgradeTest is Test {
 
     /// The readable name is derived from the number, so the two can never disagree.
     function test_versionNameMatchesTheEncodedNumber() public {
-        assertEq(new AaveV3Protocol(address(1), address(2)).versionName(), "1.1.0");
+        assertEq(new AaveV3Protocol(address(1), address(2)).versionName(), "1.3.0");
         assertEq(AdapterV1(address(adapter)).versionName(), "1.0.0");
         AdapterV2 v = new AdapterV2();
         assertEq(v.protocolVersion(), 1_001_002);
