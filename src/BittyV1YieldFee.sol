@@ -3,6 +3,7 @@ pragma solidity ^0.8.34;
 
 import {IERC20} from "openzeppelin-contracts/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "openzeppelin-contracts/contracts/token/ERC20/utils/SafeERC20.sol";
+import {BittyV1PremiumFee} from "./BittyV1PremiumFee.sol";
 
 /**
  * @title BittyV1YieldFee
@@ -47,6 +48,8 @@ abstract contract BittyV1YieldFee {
     address public constant FEE_RECIPIENT = 0xF0E7f6998B362BD15CF819C7EBfcaCe8865FECA0;
     /// 5% of what the position earned.
     uint256 public constant YIELD_FEE_BPS = 500;
+    /// What a premium vault pays instead, on the share of the gain earned while premium.
+    uint256 public constant PREMIUM_YIELD_FEE_BPS = 250;
 
     event YieldFeePaid(address indexed asset, uint256 fee);
     event YieldFeeCollected(address indexed asset, address indexed receiptToken, uint256 fee, uint256 receiptAmount);
@@ -56,6 +59,9 @@ abstract contract BittyV1YieldFee {
     struct Position {
         uint128 principal;
         bool booked;
+        /// When the gain still owed began to build: the last time the books were cleared. 0 on a
+        /// position booked before premium, whose whole gain then counts as earned without it.
+        uint64 gainSince;
     }
 
     /// A deferred withdrawal's share of the fee, settled when it is claimed (Lido).
@@ -84,9 +90,33 @@ abstract contract BittyV1YieldFee {
      */
     function _gross(address asset) internal view virtual returns (uint256);
 
-    function _owed(Position memory p, uint256 gross) private pure returns (uint256) {
+    /**
+     * The gain is split by time: the share earned while the vault was premium (`since` to `until`) pays
+     * the premium rate, the rest the normal one. Charging the rate of the moment instead would let
+     * premium bought the day before a withdrawal halve the fee on years of gain. Time stands in for
+     * the gain itself, which is close for lending and staking, whose gain accrues about evenly.
+     * Only the vault's current run of premium counts; an earlier run it let lapse is not kept.
+     */
+    function _owed(Position memory p, uint256 gross, uint64 since, uint64 until) private view returns (uint256) {
         if (!p.booked || gross <= p.principal) return 0;
-        return (gross - p.principal) * YIELD_FEE_BPS / 10_000;
+        uint256 gain = gross - p.principal;
+        uint256 normal = gain * YIELD_FEE_BPS / 10_000;
+        if (until == 0) return normal;
+        uint256 from = p.gainSince > since ? p.gainSince : since;
+        uint256 to = block.timestamp < until ? block.timestamp : until;
+        if (to <= from) return normal;
+        uint256 premiumGain = gain * (to - from) / (block.timestamp - p.gainSince);
+        return normal - premiumGain * (YIELD_FEE_BPS - PREMIUM_YIELD_FEE_BPS) / 10_000;
+    }
+
+    /**
+     * For the views and {collectYieldFee}, which the vault does not call with its premium period, so
+     * they ask it; free for a view, and paid by whoever collects.
+     */
+    function _owedAsked(Position memory p, uint256 gross) private view returns (uint256) {
+        if (!p.booked || gross <= p.principal) return 0;
+        (uint64 since, uint64 until) = BittyV1PremiumFee.premiumPeriod(_holder());
+        return _owed(p, gross, since, until);
     }
 
     /**
@@ -102,7 +132,7 @@ abstract contract BittyV1YieldFee {
      * The fee the position owes now, paid at its next withdrawal.
      */
     function feeOwed(address asset) public view returns (uint256) {
-        return _owed(_yieldFee().positions[asset], _gross(asset));
+        return _owedAsked(_yieldFee().positions[asset], _gross(asset));
     }
 
     /**
@@ -110,7 +140,7 @@ abstract contract BittyV1YieldFee {
      */
     function _net(address asset) internal view returns (uint256) {
         uint256 gross = _gross(asset);
-        return gross - _owed(_yieldFee().positions[asset], gross);
+        return gross - _owedAsked(_yieldFee().positions[asset], gross);
     }
 
     /**
@@ -132,18 +162,36 @@ abstract contract BittyV1YieldFee {
     /**
      * @dev Called before a deposit or withdrawal moves anything. Books an unbooked asset at what it is
      *      worth, owing nothing, and brings a principal above the position down to it.
+     *      `since` and `until` are the vault's premium period, (0, 0) for one that never bought any.
      * @return gross The position's value now.
      * @return owed The fee it owes now.
      */
-    function _openBooks(address asset) internal returns (uint256 gross, uint256 owed) {
+    function _openBooks(address asset, uint64 since, uint64 until) internal returns (uint256 gross, uint256 owed) {
         Position storage p = _yieldFee().positions[asset];
         gross = _gross(asset);
         if (!p.booked || gross < p.principal) {
-            p.booked = true;
-            p.principal = uint128(gross);
+            _clearBooks(p, gross);
             return (gross, 0);
         }
-        owed = _owed(p, gross);
+        owed = _owed(p, gross, since, until);
+    }
+
+    /**
+     * @dev {_openBooks} for a deposit, which pays no fee, so it never works out what is owed.
+     */
+    function _openBooksForDeposit(address asset) internal returns (uint256 gross) {
+        Position storage p = _yieldFee().positions[asset];
+        gross = _gross(asset);
+        if (!p.booked || gross < p.principal) _clearBooks(p, gross);
+    }
+
+    /**
+     * @dev Nothing owed from here: the principal is the position, and a new gain starts now.
+     */
+    function _clearBooks(Position storage p, uint256 gross) private {
+        p.booked = true;
+        p.principal = uint128(gross);
+        p.gainSince = uint64(block.timestamp);
     }
 
     /**
@@ -162,7 +210,7 @@ abstract contract BittyV1YieldFee {
         Position storage p = _yieldFee().positions[asset];
         uint256 grossAfter = _gross(asset);
         if (!deferred) {
-            p.principal = uint128(grossAfter);
+            _clearBooks(p, grossAfter);
             return;
         }
         uint256 removed = grossBefore > grossAfter ? grossBefore - grossAfter : 0;
@@ -185,14 +233,14 @@ abstract contract BittyV1YieldFee {
     function collectYieldFee(address asset) external returns (uint256 receiptAmount) {
         Position storage p = _yieldFee().positions[asset];
         uint256 gross = _gross(asset);
-        uint256 owed = _owed(p, gross);
+        uint256 owed = _owedAsked(p, gross);
         if (owed == 0) revert NoYieldFeeOwed();
 
         address token = _receiptToken(asset);
         address vault = _holder();
         receiptAmount = IERC20(token).balanceOf(vault) * owed / gross;
         IERC20(token).safeTransferFrom(vault, FEE_RECIPIENT, receiptAmount);
-        p.principal = uint128(_gross(asset));
+        _clearBooks(p, _gross(asset));
         emit YieldFeeCollected(asset, token, owed, receiptAmount);
     }
 
